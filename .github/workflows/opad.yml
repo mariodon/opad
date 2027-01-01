@@ -42,7 +42,7 @@ jobs:
       - name: Verify private R2 object write and read access
         id: storage
         env: &r2
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.us.r2.cloudflarestorage.com
           R2_BUCKET: ${{ vars.R2_BUCKET || 'opad' }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -53,9 +53,8 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
           set -euo pipefail
-          [[ "$R2_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]] || { echo 'Set R2_ACCOUNT_ID'; exit 1; }
+          [[ "$R2_ENDPOINT" =~ ^https://[0-9a-fA-F]{32}\.us\.r2\.cloudflarestorage\.com$ ]] || { echo 'Set R2_ACCOUNT_ID'; exit 1; }
           : "${AWS_ACCESS_KEY_ID:?Set R2_ACCESS_KEY_ID}" "${AWS_SECRET_ACCESS_KEY:?Set R2_SECRET_ACCESS_KEY}"
-          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
           printf '[default]\ns3 =\n    addressing_style = path\n' > "$AWS_CONFIG_FILE"
           component=$TARGET
           if [[ "$TARGET" == boot ]]; then component="boot-${DATA_GIB}g"; fi
@@ -72,7 +71,7 @@ jobs:
             else
               args=("$RUNNER_TEMP/readback.txt")
             fi
-            if ! aws --endpoint-url "$endpoint" s3api "$op" "${object[@]}" "${args[@]}" \
+            if ! aws --endpoint-url "$R2_ENDPOINT" s3api "$op" "${object[@]}" "${args[@]}" \
                 > /dev/null 2> "$RUNNER_TEMP/r2-error"; then
               code=$(sed -nE 's/.*error occurred \(([A-Za-z0-9]+)\).*/\1/p' "$RUNNER_TEMP/r2-error")
               echo "::error title=R2 $op failed::${code:-AWS CLI error} on $R2_BUCKET/$prefix/run.txt"
@@ -88,7 +87,7 @@ jobs:
         env: *r2
         run: |
           set -euo pipefail
-          aws --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" s3 cp \
+          aws --endpoint-url "$R2_ENDPOINT" s3 cp \
             "s3://${R2_BUCKET}/inputs/opd2515-my-fw.tar.gz" "$RUNNER_TEMP/fw.tar.gz" --only-show-errors
 
       - name: Check out OPPO Pad Mini v0.5.5
@@ -255,15 +254,14 @@ jobs:
         env: *r2
         run: |
           set -euo pipefail
-          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
           prefix='${{ steps.storage.outputs.prefix }}'
           files=(*)
           for file in "${files[@]}"; do test -f "$file" && test -s "$file" || exit 1; done
           shasum -a 256 "${files[@]}" > SHA256SUMS
           for file in "${files[@]}" SHA256SUMS; do
             key="$prefix/$file"
-            aws --endpoint-url "$endpoint" s3 cp "$file" "s3://$R2_BUCKET/$key" --only-show-errors
-            size=$(aws --endpoint-url "$endpoint" s3api head-object --bucket "$R2_BUCKET" --key "$key" --query ContentLength --output text)
+            aws --endpoint-url "$R2_ENDPOINT" s3 cp "$file" "s3://$R2_BUCKET/$key" --only-show-errors
+            size=$(aws --endpoint-url "$R2_ENDPOINT" s3api head-object --bucket "$R2_BUCKET" --key "$key" --query ContentLength --output text)
             [[ "$size" -eq $(wc -c < "$file") ]] || { echo "Size mismatch: $file"; exit 1; }
           done
           printf 'R2 prefix: `%s/`\n\n' "$prefix" >> "$GITHUB_STEP_SUMMARY"
