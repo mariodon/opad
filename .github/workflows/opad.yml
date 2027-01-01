@@ -1,0 +1,241 @@
+name: OPPO Pad Mini · v0.5.5
+run-name: OPD2515 · ${{ inputs.target }} · ${{ github.run_number }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Build one component and upload it to private R2
+        type: choice
+        required: true
+        default: tools
+        options: [tools, root, boot]
+      data_gib:
+        description: Boot only — APFS Data size in GiB (not the partition size)
+        type: choice
+        required: true
+        default: '128'
+        options: ['64', '96', '128', '306']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opad-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ${{ inputs.target == 'boot' && 'xcode-27' || 'ubuntu-24.04' }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ inputs.target }}
+      DATA_GIB: ${{ inputs.data_gib }}
+      OPD_BUILD_RELEASE: v0.5.5
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - name: Check R2 access and fetch Boot inputs only when needed
+        env: &r2
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET || 'opad' }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+          [[ "$R2_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]] || { echo 'Set R2_ACCOUNT_ID'; exit 1; }
+          : "${AWS_ACCESS_KEY_ID:?Set R2_ACCESS_KEY_ID}" "${AWS_SECRET_ACCESS_KEY:?Set R2_SECRET_ACCESS_KEY}"
+          export AWS_ENDPOINT_URL_S3="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          aws s3api list-objects-v2 --bucket "$R2_BUCKET" --max-keys 1 >/dev/null
+          mkdir dist
+          if [[ "$TARGET" == boot ]]; then
+            aws s3 cp "s3://${R2_BUCKET}/inputs/opd2515-my-fw.tar.gz" "$RUNNER_TEMP/fw.tar.gz" --only-show-errors
+          fi
+
+      - name: Check out OPPO Pad Mini v0.5.5
+        if: inputs.target != 'tools'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: GuangYiDing/OPPO-Pad-Mini-macOS-Release
+          ref: 9f465b0052ce8c1ba6fe6b2657ca0f9d3d649e0c
+          path: src
+          persist-credentials: false
+
+      - name: Check out the UniXNU revision pinned by v0.5.5
+        if: inputs.target == 'tools'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: GuangYiDing/UniXNU
+          ref: deabd0d995ef7943289ed7daa6f8d11e716be5fc
+          path: src
+          sparse-checkout: scripts/dual_sys
+          persist-credentials: false
+
+      - name: Test the rounding logic and cross-compile static Android ARM64 tools
+        if: inputs.target == 'tools'
+        working-directory: src/scripts/dual_sys
+        run: |
+          set -euo pipefail
+          cc -O2 -DF2FS_SELF_TEST_ONLY f2fs-shrink.c -o "$RUNNER_TEMP/rounding"
+          "$RUNNER_TEMP/rounding" self-test
+          python3 -m unittest test_dual_sys.LayoutTests
+          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          out="$GITHUB_WORKSPACE/dist/f2fs-shrink"
+          "$bin/aarch64-linux-android34-clang" -O2 -static f2fs-shrink.c -o "$out"
+          "$bin/llvm-readelf" -h -l "$out" > "$RUNNER_TEMP/elf.txt"
+          grep -E 'Machine: +AArch64' "$RUNNER_TEMP/elf.txt"
+          if grep -q INTERP "$RUNNER_TEMP/elf.txt"; then echo 'Expected static binary'; exit 1; fi
+          cp gpt.py "$GITHUB_WORKSPACE/dist/"
+
+      - name: Reclaim unused hosted runner SDKs if space is tight
+        if: inputs.target != 'tools'
+        run: |
+          set -euo pipefail
+          free_gib() { df -Pk . | awk 'NR == 2 {print int($4 / 1048576)}'; }
+          if (( $(free_gib) < 55 )); then
+            [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+            else
+              active="$(cd "$(xcode-select -p)/../.." && pwd -P)"
+              [[ "$active" == /Applications/Xcode*.app ]]
+              for app in /Applications/Xcode_*.app; do
+                if [[ -d "$app" && ! -L "$app" && "$app" != "$active" ]]; then sudo rm -rf "$app"; fi
+              done
+              sudo rm -rf /Users/runner/Library/Android
+            fi
+          fi
+          df -h .
+          (( $(free_gib) >= 36 )) || { echo 'Need at least 36 GiB free before starting'; exit 1; }
+
+      - name: Install verified ipsw CLI on the temporary Linux runner
+        if: inputs.target == 'root'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 3 -o ipsw.tar.gz https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_linux_x86_64.tar.gz
+          echo '8b34108444db320ac4d715a0b7ece5bd92e9725309a09eb7f1bbd566567c5581  ipsw.tar.gz' | sha256sum -c -
+          mkdir ipsw-bin
+          tar -xzf ipsw.tar.gz -C ipsw-bin ipsw
+          echo "$RUNNER_TEMP/ipsw-bin" >> "$GITHUB_PATH"
+
+      - name: Build SHNGROOT from Apple CDN and verify all six pinned entries
+        if: inputs.target == 'root'
+        working-directory: src
+        run: |
+          set -euo pipefail
+          img=../dist/shngroot-opd2515-26C5035r.img
+          python3 scripts/build_shngroot.py --self-test
+          python3 scripts/build_shngroot.py --delete-aea --out "$img"
+          python3 scripts/build_shngroot.py --verify "$img"
+          test -s "${img%.img}.json"
+
+      - name: Select Python for the upstream Boot build
+        if: inputs.target == 'boot'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+
+      - name: Extract only the five expected files and check firmware pins
+        if: inputs.target == 'boot'
+        working-directory: src
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/fw.tar.gz" <<'PY'
+          import sys, tarfile
+          from pathlib import Path
+          inputs = {'gpu-firmware': ('gen80900_gmu.bin', 'gen80900_sqe.fw', 'gen80900_zap.mbn'),
+                    'wifi-bdf': ('bdwlan.elf', 'regdb.bin')}
+          with tarfile.open(sys.argv[1], 'r:gz') as bundle:
+              for folder, names in inputs.items():
+                  dest = Path('inputs') / folder
+                  dest.mkdir(parents=True, exist_ok=True)
+                  for name in names:
+                      path = dest / name
+                      member = bundle.getmember(str(path))
+                      if not member.isfile() or member.size > 1024 * 1024:
+                          raise ValueError(f'Unexpected firmware entry: {path}')
+                      path.write_bytes(bundle.extractfile(member).read())
+          PY
+          for group in gpu-firmware wifi-bdf; do
+            python3 scripts/firmware_pins.py "board/opd2515/configs/$group.pins" "inputs/$group"
+          done
+
+      - name: Prepare Xcode 27 and Boot dependencies on the temporary macOS runner
+        if: inputs.target == 'boot'
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          (( ${sdk%%.*} >= 27 ))
+          xcrun --sdk iphoneos --show-sdk-version
+          brew install llvm lld zstd mtools dtc cmake blacktop/tap/ipsw bison glslang shaderc spirv-tools meson ninja
+          if ! command -v unifdef >/dev/null; then brew install unifdef; fi
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+
+      - name: Configure UniXNU and fetch locked sources
+        if: inputs.target == 'boot'
+        working-directory: src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/setup_build.sh
+          cd work/UniXNU
+          ./unixnu defconfig opd2515_macos_defconfig
+          ./unixnu fetch
+
+      - name: Generate Data seed, GPU plugin and TrustCache
+        if: inputs.target == 'boot'
+        working-directory: src
+        env:
+          MACOS_PASSWORD: ${{ secrets.MACOS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${MACOS_PASSWORD:?Set MACOS_PASSWORD for the initial macos account}"
+          export PATH="$PATH:$(brew --prefix llvm)/bin"
+          python3 scripts/build_shngroot.py --extract-os-dmg-only --delete-aea
+          python3 scripts/prepare_runtime_inputs.py build-data-seed --gib "$DATA_GIB" --user "macos:$MACOS_PASSWORD"
+          rm -f .shngroot-cache/26C5035r/*.dmg
+          python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust --build-plugin --user "macos:$MACOS_PASSWORD"
+          python3 scripts/prepare_runtime_inputs.py check
+
+      - name: Build and audit Boot image
+        if: inputs.target == 'boot'
+        working-directory: src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/build_and_audit.sh --output out/opd2515-stage6b.img
+          mv out/opd2515-stage6b.img ../dist/
+
+      - name: Publish to private R2, with SHA256SUMS last
+        working-directory: dist
+        env: *r2
+        run: |
+          set -euo pipefail
+          export AWS_ENDPOINT_URL_S3="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          component=$TARGET
+          if [[ "$TARGET" == boot ]]; then component="boot-${DATA_GIB}g"; fi
+          prefix="$OPD_BUILD_RELEASE/$component/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          files=(*)
+          for file in "${files[@]}"; do test -f "$file" && test -s "$file" || exit 1; done
+          shasum -a 256 "${files[@]}" > SHA256SUMS
+          for file in "${files[@]}" SHA256SUMS; do
+            key="$prefix/$file"
+            aws s3 cp "$file" "s3://$R2_BUCKET/$key" --only-show-errors
+            size=$(aws s3api head-object --bucket "$R2_BUCKET" --key "$key" --query ContentLength --output text)
+            [[ "$size" -eq $(wc -c < "$file") ]] || { echo "Size mismatch: $file"; exit 1; }
+          done
+          printf 'R2 prefix: `%s/`\n\n' "$prefix" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
