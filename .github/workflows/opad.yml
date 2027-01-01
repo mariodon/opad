@@ -1,15 +1,17 @@
 name: OPPO Pad Mini · v0.5.5
-run-name: OPD2515 · ${{ inputs.target }} · ${{ github.run_number }}
+run-name: OPD2515 · ${{ inputs.target || 'boot-preflight' }} · ${{ github.run_number }}
 
 on:
+  push:
+    branches: [boot-preflight]
   workflow_dispatch:
     inputs:
       target:
-        description: Build one component and upload it to private R2
+        description: Check the Boot environment or build one component for private R2
         type: choice
         required: true
         default: tools
-        options: [tools, root, boot]
+        options: [tools, root, boot-preflight, boot]
       data_gib:
         description: Boot only — APFS Data size in GiB (not the partition size)
         type: choice
@@ -21,25 +23,26 @@ permissions:
   contents: read
 
 concurrency:
-  group: opad-${{ inputs.target }}
+  group: opad-${{ inputs.target || 'boot-preflight' }}
   cancel-in-progress: false
 
 jobs:
   build:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ${{ inputs.target == 'boot' && 'xcode-27' || 'ubuntu-24.04' }}
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ${{ (inputs.target == 'tools' || inputs.target == 'root') && 'ubuntu-24.04' || 'xcode-27' }}
     timeout-minutes: 240
     defaults:
       run:
         shell: bash
     env:
-      TARGET: ${{ inputs.target }}
+      TARGET: ${{ inputs.target || 'boot-preflight' }}
       DATA_GIB: ${{ inputs.data_gib }}
       OPD_BUILD_RELEASE: v0.5.5
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
       - name: Verify private R2 object write and read access
+        if: inputs.target == 'tools' || inputs.target == 'root' || inputs.target == 'boot'
         id: storage
         env: &r2
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.us.r2.cloudflarestorage.com
@@ -169,7 +172,7 @@ jobs:
           test -s "${img%.img}.json"
 
       - name: Select Python for the upstream Boot build
-        if: inputs.target == 'boot'
+        if: startsWith(env.TARGET, 'boot')
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
@@ -199,30 +202,81 @@ jobs:
             python3 scripts/firmware_pins.py "board/opd2515/configs/$group.pins" "inputs/$group"
           done
 
-      - name: Prepare Xcode 27 and Boot dependencies on the temporary macOS runner
-        if: inputs.target == 'boot'
+      - name: Verify Apple Silicon, Xcode 27 and both SDKs
+        if: startsWith(env.TARGET, 'boot')
         run: |
           set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]]
           xcodebuild -version
           sdk=$(xcrun --sdk macosx --show-sdk-version)
           (( ${sdk%%.*} >= 27 ))
           xcrun --sdk iphoneos --show-sdk-version
+          test -d "$(xcrun --sdk macosx --show-sdk-path)/System/Library/PrivateFrameworks/IOGPU.framework"
+          printf '#include <stdio.h>\nint main(void) { return puts("macOS SDK OK") < 0; }\n' |
+            xcrun --sdk macosx clang -x c - -o "$RUNNER_TEMP/host-check"
+          "$RUNNER_TEMP/host-check"
+          printf '#include <TargetConditionals.h>\n_Static_assert(TARGET_OS_IOS, "iOS SDK required");\n' |
+            xcrun --sdk iphoneos clang -target arm64-apple-ios18.0 -x c -c - -o "$RUNNER_TEMP/ios-check.o"
+
+      - name: Prepare Boot dependencies on the temporary macOS runner
+        if: startsWith(env.TARGET, 'boot')
+        run: |
+          set -euo pipefail
           brew install llvm lld zstd mtools dtc cmake blacktop/tap/ipsw bison glslang shaderc spirv-tools meson ninja
           if ! command -v unifdef >/dev/null; then brew install unifdef; fi
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
 
-      - name: Configure UniXNU and fetch locked sources
-        if: inputs.target == 'boot'
+      - name: Check GPU compiler requirements and Boot utilities
+        if: startsWith(env.TARGET, 'boot')
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$(brew --prefix llvm)/bin"
+          for cmd in ld.lld mformat mcopy dtc cmake unifdef ipsw zstd meson llvm-nm; do
+            command -v "$cmd" || { echo "::error::Missing Boot tool $cmd"; exit 1; }
+          done
+          PYTHONPATH=scripts python3 - <<'PY'
+          import os
+          from prepare_runtime_inputs import gpu_build_environment
+          try:
+              gpu_build_environment(dict(os.environ))
+          except RuntimeError as exc:
+              print(f"::error::{exc}")
+              raise
+          PY
+
+      - name: Verify Apple IPSW manifest without fetching system images
+        if: env.TARGET == 'boot-preflight'
+        working-directory: src
+        run: python3 scripts/build_shngroot.py --check-only
+
+      - name: Initialize pinned UniXNU and submodules
+        if: startsWith(env.TARGET, 'boot')
+        working-directory: src
+        run: |
+          set -euo pipefail
+          bash scripts/setup_build.sh
+          cd work/UniXNU
+          [[ "$(git rev-parse HEAD)" == deabd0d995ef7943289ed7daa6f8d11e716be5fc ]]
+          ./unixnu defconfig opd2515_macos_defconfig
+
+      - name: Fetch locked UniXNU sources for OPD2515
+        if: startsWith(env.TARGET, 'boot')
         working-directory: src
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          bash scripts/setup_build.sh
           cd work/UniXNU
-          ./unixnu defconfig opd2515_macos_defconfig
           ./unixnu fetch
+          ./unixnu status
+          df -h .
+
+      - name: Run upstream macOS Gate C host checks without device firmware
+        if: env.TARGET == 'boot-preflight'
+        working-directory: src
+        run: python3 scripts/preflight_audit.py --public --gate-c-only --suite-filter macos-only
 
       - name: Generate Data seed, GPU plugin and TrustCache
         if: inputs.target == 'boot'
@@ -250,6 +304,7 @@ jobs:
           mv out/opd2515-stage6b.img ../dist/
 
       - name: Publish to private R2, with SHA256SUMS last
+        if: steps.storage.outcome == 'success'
         working-directory: dist
         env: *r2
         run: |
