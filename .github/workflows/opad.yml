@@ -273,6 +273,34 @@ jobs:
           ./unixnu status
           df -h .
 
+      - name: Run Gate C UFS simulator in isolation before building runtime inputs
+        if: startsWith(env.TARGET, 'boot')
+        working-directory: src
+        run: |
+          set -euo pipefail
+          # The simulator runs at 20x wall time. Run it without competing Gate C workers.
+          # Use the pinned audit's own runner and input hashes so the full audit can reuse a pass.
+          PYTHONPATH=scripts python3 - <<'PY'
+          import preflight_audit as audit
+
+          tests = audit.ROOT / "tests"
+          xnu = audit.ROOT / "board/opd2515/patches/xnu"
+          watched = [
+              tests / "ufs_driver_sim.c",
+              audit.PKG_DIR / "Opd2515UfsQueue.h",
+              audit.PKG_DIR / "Opd2515RootWindows.cpp",
+              audit.PKG_DIR / "Opd2515UfsBlockStorage.cpp",
+              xnu / "series", *sorted(xnu.glob("*.patch")),
+          ]
+          _, status, message, _ = audit._run_python_unittest(
+              "test_ufs_driver_sim", tests / "test_ufs_driver_sim.py", watched,
+              use_cache=True, workspace_root=audit.WORKSPACE_ROOT,
+          )
+          print(message)
+          if status != "PASS":
+              raise SystemExit(1)
+          PY
+
       - name: Run upstream macOS Gate C host checks without device firmware
         if: env.TARGET == 'boot-preflight'
         working-directory: src
