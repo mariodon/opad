@@ -39,13 +39,15 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
-      - name: Check R2 access and fetch Boot inputs only when needed
+      - name: Verify private R2 object write and read access
+        id: storage
         env: &r2
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ vars.R2_BUCKET || 'opad' }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
+          AWS_CONFIG_FILE: ${{ runner.temp }}/opad-aws-config
           AWS_EC2_METADATA_DISABLED: 'true'
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
@@ -53,12 +55,41 @@ jobs:
           set -euo pipefail
           [[ "$R2_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]] || { echo 'Set R2_ACCOUNT_ID'; exit 1; }
           : "${AWS_ACCESS_KEY_ID:?Set R2_ACCESS_KEY_ID}" "${AWS_SECRET_ACCESS_KEY:?Set R2_SECRET_ACCESS_KEY}"
-          export AWS_ENDPOINT_URL_S3="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          aws s3api list-objects-v2 --bucket "$R2_BUCKET" --max-keys 1 >/dev/null
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          printf '[default]\ns3 =\n    addressing_style = path\n' > "$AWS_CONFIG_FILE"
+          component=$TARGET
+          if [[ "$TARGET" == boot ]]; then component="boot-${DATA_GIB}g"; fi
+          prefix="$OPD_BUILD_RELEASE/$component/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
           mkdir dist
-          if [[ "$TARGET" == boot ]]; then
-            aws s3 cp "s3://${R2_BUCKET}/inputs/opd2515-my-fw.tar.gz" "$RUNNER_TEMP/fw.tar.gz" --only-show-errors
-          fi
+
+          # Test the actual output prefix, not bucket listing. SHA256SUMS marks a completed build.
+          printf 'workflow=%s\ncomponent=%s\n' "$GITHUB_SHA" "$component" > "$RUNNER_TEMP/run.txt"
+          object=(--bucket "$R2_BUCKET" --key "$prefix/run.txt")
+          for op in put-object get-object; do
+            if [[ "$op" == put-object ]]; then
+              args=(--body "$RUNNER_TEMP/run.txt")
+            else
+              args=("$RUNNER_TEMP/readback.txt")
+            fi
+            if ! aws --endpoint-url "$endpoint" s3api "$op" "${object[@]}" "${args[@]}" \
+                > /dev/null 2> "$RUNNER_TEMP/r2-error"; then
+              code=$(sed -nE 's/.*error occurred \(([A-Za-z0-9]+)\).*/\1/p' "$RUNNER_TEMP/r2-error")
+              echo "::error title=R2 $op failed::${code:-AWS CLI error} on $R2_BUCKET/$prefix/run.txt"
+              cat "$RUNNER_TEMP/r2-error" >&2
+              exit 1
+            fi
+          done
+          cmp "$RUNNER_TEMP/run.txt" "$RUNNER_TEMP/readback.txt"
+          echo "R2 object write and readback passed: $R2_BUCKET/$prefix/"
+
+      - name: Download private firmware bundle for Boot
+        if: inputs.target == 'boot'
+        env: *r2
+        run: |
+          set -euo pipefail
+          aws --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" s3 cp \
+            "s3://${R2_BUCKET}/inputs/opd2515-my-fw.tar.gz" "$RUNNER_TEMP/fw.tar.gz" --only-show-errors
 
       - name: Check out OPPO Pad Mini v0.5.5
         if: inputs.target != 'tools'
@@ -224,17 +255,15 @@ jobs:
         env: *r2
         run: |
           set -euo pipefail
-          export AWS_ENDPOINT_URL_S3="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          component=$TARGET
-          if [[ "$TARGET" == boot ]]; then component="boot-${DATA_GIB}g"; fi
-          prefix="$OPD_BUILD_RELEASE/$component/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          prefix='${{ steps.storage.outputs.prefix }}'
           files=(*)
           for file in "${files[@]}"; do test -f "$file" && test -s "$file" || exit 1; done
           shasum -a 256 "${files[@]}" > SHA256SUMS
           for file in "${files[@]}" SHA256SUMS; do
             key="$prefix/$file"
-            aws s3 cp "$file" "s3://$R2_BUCKET/$key" --only-show-errors
-            size=$(aws s3api head-object --bucket "$R2_BUCKET" --key "$key" --query ContentLength --output text)
+            aws --endpoint-url "$endpoint" s3 cp "$file" "s3://$R2_BUCKET/$key" --only-show-errors
+            size=$(aws --endpoint-url "$endpoint" s3api head-object --bucket "$R2_BUCKET" --key "$key" --query ContentLength --output text)
             [[ "$size" -eq $(wc -c < "$file") ]] || { echo "Size mismatch: $file"; exit 1; }
           done
           printf 'R2 prefix: `%s/`\n\n' "$prefix" >> "$GITHUB_STEP_SUMMARY"
